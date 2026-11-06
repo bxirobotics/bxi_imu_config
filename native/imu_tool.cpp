@@ -849,7 +849,6 @@ static int shell(Session& session) {
     }
     return 0;
 }
-#ifndef IMU_TOOL_TEST
 int main(int argc, char** argv) {
     struct sigaction action{}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, nullptr); sigaction(SIGTERM, &action, nullptr);
@@ -863,4 +862,3 @@ int main(int argc, char** argv) {
         std::cerr << e.what() << '\n'; return interrupted ? 128 + interrupted : 1;
     }
 }
-#endif

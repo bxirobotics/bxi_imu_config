@@ -147,9 +147,8 @@ RMS 1 deg/s、姿态变化 1°、设零读回容差 0.05° 是本工具的工程
 
 - 原生超核数据解码目前支持 HI91；其它输出帧需要先配置为 HI91。
 - Yesense `YIS320T-AQMI / V01.02.05` 现场对当前 Flash 姿态设零请求返回 `FF`。指令与配套旧版 ROS 示例一致，但该固件拒绝的具体原因尚未确认；工具不会自动重试。
-- 真实设备已验证双品牌身份、参数查询和约 200 / 500 Hz 数据读取。自动化测试使用伪终端，不等同于真机 Flash、重启和校零验收。
-- 测试不需要实际 IMU 或第三方 Python 包。构建与验证方法见 [开发说明](docs/DEVELOPMENT.md)。
-- ARM64 已通过 QEMU 启动、协议断言及 26 项伪终端测试，尚未进行 ARM 真机串口验收。
+- 真实设备已验证双品牌身份、参数查询和约 200 / 500 Hz 数据读取；Flash 写入与校零仍需真机验收。
+- 构建和下载方式见[开发说明](docs/DEVELOPMENT.md)。ARM64 尚未进行真机串口验收。
 - 协议帧、厂商依据及常见问题见 [协议与排错](docs/PROTOCOL.md)。
 
 ## 仓库结构
@@ -159,16 +158,12 @@ RMS 1 deg/s、姿态变化 1°、设零读回容差 0.05° 是本工具的工程
 ├── README.md
 ├── build_binary.sh          # 静态单文件构建
 ├── download_imu_tool.sh     # 按当前平台下载并统一命名
-├── native/
-│   ├── imu_tool.cpp         # C++17 程序
-│   └── test_protocol.cpp    # 协议、静止判据断言及离线回放
-├── test_native.py           # Python 标准库伪终端集成测试
-├── test_download.py         # 本地 HTTP 下载与失败保护测试
+├── native/imu_tool.cpp      # C++17 程序
 ├── dist/
 │   ├── imu-tool             # x86_64 Linux 静态程序
 │   └── imu-tool-arm         # ARM64 Linux 静态程序
 └── docs/
-    ├── DEVELOPMENT.md      # 构建、测试与上传
+    ├── DEVELOPMENT.md      # 构建与下载
     └── PROTOCOL.md         # 协议说明与已知问题
 ```
 
