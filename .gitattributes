@@ -3,4 +3,4 @@
 *.cpp text eol=lf
 *.py text eol=lf
 *.md text eol=lf
-dist/imu-tool binary
+dist/imu-tool* binary

@@ -2,16 +2,34 @@
 
 用于 Linux 的元生 Yesense / 超核 HiPNUC 串口控制终端，支持并行探测、多设备选择、参数配置、数据查看与姿态设零。
 
-C++17 实现，预编译程序为约 2.3 MB 的 **x86_64 Linux 静态单文件**。运行无需 Python、SDK、共享运行库或网络。
+C++17 实现，提供 **x86_64 / ARM64 Linux 静态单文件**。运行无需 Python、SDK、共享运行库或网络。
 
 ## 快速开始
 
-在仓库根目录运行：
+从下载站获取当前平台版本，统一保存为当前目录的 `imu-tool`：
+
+```bash
+bash download_imu_tool.sh
+./imu-tool
+```
+
+脚本默认从 `https://download.bxirobotics.cn/d/ELF3/bxi_imu_config` 下载，只需要 Bash、常见系统命令以及 `curl` / `wget` 其中一个。可用 `bash download_imu_tool.sh ~/bin` 指定保存目录；下载成功后自动赋予执行权限，不自动运行。失败、网页响应或架构不符时保留已有程序。
+
+| `uname -m` | 下载站文件名 | 本地保存名 |
+| --- | --- | --- |
+| `x86_64` / `amd64` | `imu-tool` | `imu-tool` |
+| `aarch64` / `arm64` | `imu-tool-arm` | `imu-tool` |
+
+ARM 版本为 **64 位 ARMv8-A**，适用于使用 ARM64 Linux 的 RK3588、Jetson 等设备，不支持 32 位 `armv7l`。上传到下载站时保持表中的文件名；下载站目录网页与文件直链不同，直链包含 `/d/`。
+
+也可以直接使用仓库中的预编译文件（x86_64 示例）：
 
 ```bash
 chmod +x dist/imu-tool
 ./dist/imu-tool
 ```
+
+ARM64 运行 `chmod +x dist/imu-tool-arm && ./dist/imu-tool-arm`。
 
 首次使用建议先扫描、选中设备，再只读查看：
 
@@ -52,9 +70,15 @@ chmod +x build_binary.sh
 ./dist/imu-tool help
 ```
 
-构建结果为 `dist/imu-tool`。脚本先生成临时文件，编译成功后才替换原程序；已运行的进程需要 `quit` 后重新启动才能使用新版。
+构建默认使用本机架构：x86_64 输出 `dist/imu-tool`，ARM64 输出 `dist/imu-tool-arm`。脚本先生成临时文件，编译成功后才替换对应架构的程序；两个版本互不覆盖。已运行的进程需要 `quit` 后重新启动才能使用新版。
 
-预编译文件仅适用于 x86_64 Linux。ARM64 等其它 Linux 架构需要在目标架构上构建，不能直接使用此预编译文件。可通过 `CXX` 指定已有编译器，例如 `CXX=clang++ ./build_binary.sh`，前提是对应静态运行库可用。
+在 x86_64 Linux 上交叉构建 ARM64（构建机需先准备 `g++-aarch64-linux-gnu` 及 ARM64 静态库）：
+
+```bash
+./build_binary.sh arm64
+```
+
+可通过 `CXX` 指定已有编译器，例如 `CXX=/path/to/aarch64-linux-gnu-g++ ./build_binary.sh arm64`。脚本检查编译器目标架构，避免生成错误命名的程序。
 
 ## 命令
 
@@ -125,6 +149,7 @@ RMS 1 deg/s、姿态变化 1°、设零读回容差 0.05° 是本工具的工程
 - Yesense `YIS320T-AQMI / V01.02.05` 现场对当前 Flash 姿态设零请求返回 `FF`。指令与配套旧版 ROS 示例一致，但该固件拒绝的具体原因尚未确认；工具不会自动重试。
 - 真实设备已验证双品牌身份、参数查询和约 200 / 500 Hz 数据读取。自动化测试使用伪终端，不等同于真机 Flash、重启和校零验收。
 - 测试不需要实际 IMU 或第三方 Python 包。构建与验证方法见 [开发说明](docs/DEVELOPMENT.md)。
+- ARM64 已通过 QEMU 启动、协议断言及 26 项伪终端测试，尚未进行 ARM 真机串口验收。
 - 协议帧、厂商依据及常见问题见 [协议与排错](docs/PROTOCOL.md)。
 
 ## 仓库结构
@@ -133,12 +158,15 @@ RMS 1 deg/s、姿态变化 1°、设零读回容差 0.05° 是本工具的工程
 .
 ├── README.md
 ├── build_binary.sh          # 静态单文件构建
+├── download_imu_tool.sh     # 按当前平台下载并统一命名
 ├── native/
 │   ├── imu_tool.cpp         # C++17 程序
 │   └── test_protocol.cpp    # 协议、静止判据断言及离线回放
 ├── test_native.py           # Python 标准库伪终端集成测试
+├── test_download.py         # 本地 HTTP 下载与失败保护测试
 ├── dist/
-│   └── imu-tool             # x86_64 Linux 预编译程序
+│   ├── imu-tool             # x86_64 Linux 静态程序
+│   └── imu-tool-arm         # ARM64 Linux 静态程序
 └── docs/
     ├── DEVELOPMENT.md      # 构建、测试与上传
     └── PROTOCOL.md         # 协议说明与已知问题

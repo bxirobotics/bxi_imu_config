@@ -3,6 +3,7 @@
 /logs/
 /dist/*
 !/dist/imu-tool
+!/dist/imu-tool-arm
 __pycache__/
 *.py[cod]
 .venv/
