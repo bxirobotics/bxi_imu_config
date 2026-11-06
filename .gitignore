@@ -1,0 +1,18 @@
+# Local build and test output
+/.build/
+/logs/
+/dist/*
+!/dist/imu-tool
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local editor and environment settings
+.idea/
+.vscode/
+.env
+.env.*
+*.swp
+*.log
+*.zip
