@@ -6,8 +6,10 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <glob.h>
 #include <iomanip>
@@ -19,6 +21,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -195,7 +198,12 @@ static std::string hip_request(Serial& s, const std::string& command, double tim
                     size_t n = u16(b.data() + 2) + 6;
                     if (n <= 512 && n > 6) {
                         if (b.size() < n) break;
-                        b.erase(b.begin(), b.begin() + n); text.clear(); continue;
+                        // A telemetry frame can fall between fragments of one
+                        // reply line. Preserve the line across valid frames.
+                        const auto* p = b.data();
+                        if (crc16(p + 6, n - 6, crc16(p, 4)) != u16(p + 4)) text.clear();
+                        b.erase(b.begin(), b.begin() + n);
+                        continue;
                     }
                 }
             }
@@ -541,6 +549,7 @@ static Stats capture(Match& m, double duration, bool view = false) {
 }
 struct Options {
     std::string port, command;
+    std::filesystem::path firmware_path;
     int mode = 3;
     double window = 3, static_limit = 1, duration = 0;
     bool dry = false, yes = false, no_save = false;
@@ -630,6 +639,8 @@ static void verify(Match& m, const Options& o) {
 }
 static void help() {
     std::cout << "用法: imu-tool [-p 串口] [命令] [选项]\n"
+              << "  firmware                  查询选中的超核 IMU 固件版本\n"
+              << "  update 固件路径           使用指定的固件升级超核 IMU\n"
               << "  configure [--dry-run]    识别并配置；--dry-run 只读\n"
               << "  view [--duration 秒]     查看姿态、角速度、加速度和温度\n"
               << "  zero                     姿态设零（不修改陀螺零偏）、读回并保存\n"
@@ -667,18 +678,107 @@ static Options parse(const std::vector<std::string>& args, const std::string& de
         else if (a == "--no-save") o.no_save = true;
         else if (a == "-h" || a == "--help") o.command = "help";
         else {
-            require(o.command.empty() && (a == "configure" || a == "setup" || a == "zero" || a == "view" || a == "verify" || a == "help" || a == "shell" || a == "scan" || a == "devices"), "未知命令或选项: " + a);
+            require(o.command.empty() && (a == "configure" || a == "setup" || a == "zero" ||
+                a == "view" || a == "verify" || a == "help" || a == "shell" ||
+                a == "scan" || a == "devices" || a == "update" || a == "firmware"),
+                "未知命令或选项: " + a);
             o.command = a;
+            if (o.command == "update") {
+                require(i + 1 < args.size() && !args[i + 1].empty() && args[i + 1].front() != '-',
+                        "用法: update 固件路径");
+                o.firmware_path = std::filesystem::absolute(value());
+                require(std::filesystem::is_regular_file(o.firmware_path),
+                        "找不到固件文件: " + o.firmware_path.string());
+            }
         }
     }
     require(!o.dry || o.command == "configure", "--dry-run 只用于 configure");
     if (o.port == "auto") o.port.clear();
     return o;
 }
+
+static std::filesystem::path update_script() {
+    namespace fs = std::filesystem;
+    const auto executable_dir = fs::canonical("/proc/self/exe").parent_path();
+    for (const auto& directory : {executable_dir, executable_dir.parent_path()}) {
+        auto script = directory / "config" / "imu_tool_update.py";
+        if (fs::is_regular_file(script)) return script;
+    }
+    throw std::runtime_error("找不到 config/imu_tool_update.py，请安装完整的固件升级文件");
+}
+
+static void run_update_process(std::vector<std::string> arguments) {
+    std::vector<char*> argv;
+    for (auto& argument : arguments) argv.push_back(argument.data());
+    argv.push_back(nullptr);
+    require(!interrupted, "升级已取消");
+    const pid_t pid = fork();
+    require(pid >= 0, "无法启动固件升级程序");
+    if (pid == 0) {
+        execvp(argv.front(), argv.data());
+        perror("启动 python3 失败");
+        _exit(127);
+    }
+    int status = 0;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    require(result == pid, "无法获取固件升级程序状态");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "升级程序未成功完成，请查看上方输出并重新 scan");
+}
+
+static std::string hipnuc_version(const std::string& identity) {
+    auto version = field(identity, "APP_VER");
+    return version.empty() ? field(identity, "SW_VERSION") : version;
+}
+
+static std::string hipnuc_identity(Match& match) {
+    // LOG VERSION is read-only. Retry an acknowledged but incomplete reply.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto identity = hip_request(*match.serial, "LOG VERSION");
+        const auto model = field(identity, "PNAME");
+        if (model.empty()) continue;
+        require(model == match.model,
+                "超核 IMU 型号不符（扫描: " + match.model + "，当前: " + model + "），请重新 scan");
+        if (!hipnuc_version(identity).empty()) return identity;
+    }
+    throw std::runtime_error("超核 IMU 的版本应答不完整（缺少型号或版本），请重试 firmware");
+}
+
+static void show_firmware(Match& match) {
+    require(match.brand == "HiPNUC", "firmware 目前支持超核 HiPNUC IMU");
+    auto version = hipnuc_version(hipnuc_identity(match));
+    if (version.size() == 3 &&
+        std::all_of(version.begin(), version.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        version.insert(2, ".");
+        version.insert(1, ".");
+    }
+    std::cout << "当前固件版本: " << version << '\n';
+}
+
+static void update(Match& match, const Options& o) {
+    require(match.brand == "HiPNUC", "固件升级目前只支持超核 HiPNUC");
+    const auto script = update_script();
+    const auto identity = hipnuc_identity(match);
+    auto uid = field(identity, "UUID");
+    if (uid.empty()) uid = field(identity, "SN");
+    std::vector<std::string> arguments{
+        "python3", "-B", script.string(), "--port", match.port,
+        "--baudrate", std::to_string(match.serial->baud), "--model", match.model,
+        "--image", o.firmware_path.string()};
+    if (!uid.empty()) arguments.insert(arguments.end(), {"--serial", uid});
+    match.serial.reset();  // The Python SDK reopens and locks the same serial port.
+    run_update_process(std::move(arguments));
+}
+
 static void act(Match& match, const Options& o) {
     require(bool(match.serial), "设备连接已失效，请重新 scan 并选择设备");
     std::cout << "[设备] " << match.brand << " " << match.model << " " << match.port << '\n';
     try {
+        if (o.command == "firmware") { show_firmware(match); return; }
+        if (o.command == "update") { update(match, o); return; }
         if (o.command == "configure" || o.command == "setup") configure(match, o.dry);
         if (o.command == "zero" || o.command == "setup") calibrate(match, o);
         else if (o.command == "verify") verify(match, o);
@@ -736,7 +836,7 @@ struct Session {
             } else selected = int(found - devices.begin());
             port = target;
         } else if (devices.empty()) discover("");
-        if (selected < 0 && o.dry) {
+        if (selected < 0 && o.dry && o.command == "configure") {
             for (auto& device : devices) act(device, o);
             return;
         }
@@ -747,6 +847,17 @@ struct Session {
             std::string choice; std::getline(std::cin, choice); choose(choice);
         }
         act(devices[selected], o);
+        if (o.command == "update" && !interrupted) {
+            const auto target_port = devices[selected].port;
+            try {
+                auto matches = scan(target_port);
+                require(matches.front().brand == devices[selected].brand &&
+                        matches.front().model == devices[selected].model, "串口上的设备已变化");
+                devices[selected] = std::move(matches.front());
+            } catch (const std::exception& e) {
+                std::cerr << "升级命令已结束，重连失败，请重新 scan: " << e.what() << '\n';
+            }
+        }
     }
 };
 static int run(const Options& o) {
@@ -801,10 +912,12 @@ static bool input_line(const std::string& prompt, std::string& line, const std::
             size_t start = line.find_last_of(' '); start = start == std::string::npos ? 0 : start + 1;
             std::string prefix = line.substr(start);
             std::vector<std::string> choices;
-            if (start == 0) choices = {"scan", "devices", "select", "configure", "setup", "zero", "view", "verify", "port", "help", "quit", "exit"};
+            if (start == 0) choices = {"scan", "devices", "select", "configure", "setup", "zero", "view", "verify", "firmware", "update", "port", "help", "quit", "exit"};
             else if (line.substr(0, 5) == "port " || (start >= 3 && line.substr(start - 3, 3) == "-p ") || (start >= 7 && line.substr(start - 7, 7) == "--port ")) {
                 choices = paths("/dev/ttyUSB*"); auto acm = paths("/dev/ttyACM*"); choices.insert(choices.end(), acm.begin(), acm.end()); choices.push_back("auto");
-            } else choices = {"--dry-run", "--duration", "--mode", "--window", "--static-limit", "--no-save", "--yes", "--port"};
+            } else if (line.rfind("update ", 0) != 0 && line.rfind("firmware ", 0) != 0) {
+                choices = {"--dry-run", "--duration", "--mode", "--window", "--static-limit", "--no-save", "--yes", "--port"};
+            }
             choices.erase(std::remove_if(choices.begin(), choices.end(), [&](const std::string& s) { return s.compare(0, prefix.size(), prefix) != 0; }), choices.end());
             if (choices.size() == 1) { line.replace(start, std::string::npos, choices[0] + " "); redraw(); }
             else if (!choices.empty()) { std::cout << '\n'; for (const auto& s : choices) std::cout << s << "  "; std::cout << '\n'; redraw(); }

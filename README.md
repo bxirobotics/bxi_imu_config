@@ -93,6 +93,8 @@ chmod +x build_binary.sh
 | `zero` | 静止检查、姿态设零、读回检查 |
 | `setup` | 配置成功后执行姿态设零 |
 | `verify` | 元生只读检查；超核撤销后重新校平并保存 |
+| `fireware` | 查询选中的超核 IMU 固件版本 |
+| `update 固件路径` | 使用指定的镜像升级超核 IMU |
 | `port [路径\|auto]` | 查看或设置默认端口 |
 | `help` | 查看命令和选项 |
 | `quit` / `exit` | 退出并释放连接 |
@@ -100,6 +102,24 @@ chmod +x build_binary.sh
 `-p` / `--port` 可显式指定端口，例如 `zero -p /dev/ttyACM1`。单台设备自动选中；多台设备需要选择编号。无效选择或动作失败不会自动切换到其它设备。
 
 选择和连接仅保留在当前进程。设备拔插后运行 `scan`，按新列表重新选择；USB 串口编号可能变化。断开时程序释放失效连接、标记设备已断开，不自动重试配置或校零。
+
+## 超核固件升级
+
+通过遥控器停止机器人后，用 `scan` / `select` 选中超核。指定适用于该型号的 Intel HEX 应用固件。
+必须提供一个固件路径，可使用相对于当前工作目录的路径或绝对路径。路径含空格时用引号包住。
+
+```text
+imu> fireware
+imu> update config/firmware.hex
+```
+
+工具使用超核 SDK 校验镜像格式和 CRC，并比较镜像内版本。设备已是该版本或更新时跳过刷写。
+升级期间保持 IMU 静止和供电，工具会在重启后读回版本。
+
+升级使用启动用户的 `~/hipnuc_venv`。环境缺少 SDK 时，从 `enviroment/python/` 安装。
+缺少 venv 组件时会调用 `sudo apt install -y python3.10-venv`。
+可将 `setuptools`、`pyserial`、`click` 等安装依赖的 wheel 放到 `enviroment/wheels/` 供离线安装。
+分发时需让二进制能在同级目录或上一级目录找到 `config/`，并将 `enviroment/` 放在 `config/` 旁边。
 
 ## 探测和配置
 
