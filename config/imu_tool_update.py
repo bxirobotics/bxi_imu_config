@@ -4,7 +4,6 @@ import argparse
 import os
 from pathlib import Path
 import pwd
-import re
 import subprocess
 import sys
 
@@ -59,12 +58,6 @@ def ensure_environment():
         os.execv(python, [str(python), "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
-def version_key(version):
-    if not version or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError(f"无法识别固件版本: {version!r}")
-    return tuple(map(int, version.split(".")))
-
-
 def flash(image_path, port, baudrate, model, serial):
     from hipnuc import SerialDevice, update_serial
     from hipnuc._firmware_image import load_image
@@ -72,18 +65,14 @@ def flash(image_path, port, baudrate, model, serial):
     image = load_image(image_path)
     if image.debug:
         raise ValueError(f"固件使用调试校验标志: {image_path}")
-    target_version = image.version
-    target = version_key(target_version)
     with SerialDevice(port, baudrate, timeout=2.0) as device:
         info = device.read_info()
     if info.product_name != model or (serial and info.serial_number != serial):
         raise ValueError("串口上的设备身份与此前的选择不符，请重新 scan")
 
-    current = version_key(info.firmware_version)
-    print(f"{model} {port}: {info.firmware_version} -> {target_version} ({image_path.name})")
-    if current >= target:
-        print("设备已是当前版本或更新版本，跳过刷写。")
-        return
+    current_version = info.firmware_version or "未知"
+    target_version = image.version or "未知"
+    print(f"{model} {port}: {current_version} -> {target_version} ({image_path.name})")
 
     shown = -1
 

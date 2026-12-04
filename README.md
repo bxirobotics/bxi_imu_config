@@ -113,7 +113,7 @@ imu> fireware
 imu> update config/firmware.hex
 ```
 
-工具使用超核 SDK 校验镜像格式和 CRC，并比较镜像内版本。设备已是该版本或更新时跳过刷写。
+工具使用超核 SDK 校验镜像格式和 CRC。校验通过并确认目标设备后会写入指定镜像，支持重刷同版本和降级。
 升级期间保持 IMU 静止和供电，工具会在重启后读回版本。
 
 升级使用启动用户的 `~/hipnuc_venv`。环境缺少 SDK 时，从 `enviroment/python/` 安装。
