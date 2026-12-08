@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import serial
 
 from . import _postupdate
-from ._connection import SERIAL_OPEN_ERRORS, open_error, reset_line_coding
+from ._connection import SERIAL_OPEN_ERRORS, _error_kind, open_error, reset_line_coding
 from .can import _bus_hint
 from ._firmware_image import FirmwareImage, load_image
 from .errors import DeviceError, HipnucError, ResponseTimeout, TransportError, VerificationError
@@ -277,52 +277,98 @@ def _ping_reply(data: bytes) -> bool:
     return False
 
 
-def _catch_bootloader(port: str, wait: float) -> tuple[serial.Serial, _Kboot]:
-    """Ping at 115200 through a power cycle for up to ``wait`` seconds.
+def _port_unavailable(error: BaseException) -> bool:
+    """Missing or disconnected ports can be retried before erasing flash."""
+    kind = _error_kind(error)
+    if kind in ("permission", "busy", "baudrate"):
+        return False
+    if kind == "missing":
+        return True
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        code = getattr(error, "errno", None)
+        if code is None and error.args and isinstance(error.args[0], int):
+            code = error.args[0]
+        if code in (errno.EIO, errno.ENXIO, errno.EBADF):
+            return True
+        # pySerial may report a removed USB device without an errno.
+        if isinstance(error, serial.SerialException):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
-    After power-up the bootloader listens for about 100 ms before it starts a
-    valid application, so this is the only way in when that application hangs
-    (for example an image for another MCU) or the bootloader stopped answering.
+
+def _catch_bootloader(
+    port: str, wait: float, *, wait_for_port: bool = False
+) -> tuple[serial.Serial, _Kboot]:
+    """Ping at 115200 through a power cycle, optionally reopening a missing port.
+
+    The single deadline covers both port arrival and bootloader detection.
+    Only the handshake is retried; application erase/write is never retried here.
     """
     if not wait:
         raise ResponseTimeout(f"Neither the application nor the bootloader answered on {port}")
-    _logger.warning(
-        "Power-cycle the device on %s now: unplug its connector, power and serial lines "
-        "together, and plug it back; a USB serial adapter stays in the computer. "
-        "Waiting up to %.0f s for its bootloader.",
-        port,
-        wait,
-    )
-    connection = _open_serial(port, 115200)
+    if wait_for_port:
+        _logger.warning(
+            "Power-cycle the device on %s now. Waiting up to %.0f s for its serial "
+            "port and bootloader; disconnected ports will be reopened.", port, wait,
+        )
+    else:
+        _logger.warning(
+            "Power-cycle the device on %s now: unplug its connector, power and serial lines "
+            "together, and plug it back; a USB serial adapter stays in the computer. "
+            "Waiting up to %.0f s for its bootloader.", port, wait,
+        )
+    deadline = time.monotonic() + wait
+    connection = None
+    received = b""
+    last_error = None
     try:
-        boot = _Kboot(connection)
-        deadline = time.monotonic() + wait
-        received = b""
         while time.monotonic() < deadline:
-            boot.write(b"\x5a\xa6")
-            time.sleep(0.02)  # Several pings land in the window.
             try:
-                received = (received + connection.read(connection.in_waiting))[-64:]
-            except OSError as error:
-                raise TransportError(f"Bootloader serial read failed: {error}") from error
-            if _ping_reply(received):  # Application output at 115200 can hold 5A A7 too.
-                # A cold bootloader still starts the application about 1 s after
-                # a ping that no command follows, and draining late adapter bytes
-                # can take longer: hold it with a command, then resynchronize.
-                boot.write(_frame(0xA4, bytes((7, 0, 0, 1)) + struct.pack("<I", 0x0B)))
-                boot.connect(3)
-                _logger.info("Found the bootloader on %s at 115200 baud", port)
-                return connection, boot
+                if connection is None:
+                    connection = _open_serial(port, 115200)
+                    boot = _Kboot(connection)
+                    received = b""
+                    _logger.info("Opened %s at 115200; sending bootloader pings", port)
+                boot.write(b"\x5a\xa6")
+                time.sleep(0.01)
+                try:
+                    received = (received + connection.read(connection.in_waiting))[-64:]
+                except OSError as error:
+                    raise TransportError(f"Bootloader serial read failed: {error}") from error
+                if _ping_reply(received):
+                    # Hold the cold bootloader with a read-only property command.
+                    boot.write(_frame(0xA4, bytes((7, 0, 0, 1)) + struct.pack("<I", 0x0B)))
+                    boot.connect(3)
+                    _logger.info("Found the bootloader on %s at 115200 baud", port)
+                    return connection, boot
+            except (TransportError, VerificationError) as error:
+                if not wait_for_port or not (
+                    isinstance(error, (ResponseTimeout, VerificationError)) or _port_unavailable(error)
+                ):
+                    raise
+                last_error = error
+                if connection is not None:
+                    _close_quietly(connection)
+                    connection = None
+                received = b""
+                time.sleep(0.02)
+        detail = f" Last serial error: {last_error}" if last_error else ""
         raise ResponseTimeout(
-            f"No bootloader answered on {port}. Check the port, then run the update again "
-            "and power-cycle the device itself when asked."
+            f"No bootloader answered on {port} within {wait:g} s. Check the port, "
+            "then run the update again and power-cycle the device when asked." + detail
         )
     except BaseException:
-        _close_quietly(connection)
+        if connection is not None:
+            _close_quietly(connection)
         raise
 
 
-def _enter_bootloader(port: str, baudrate: int, wait: float) -> tuple[serial.Serial, _Kboot]:
+def _enter_bootloader(
+    port: str, baudrate: int, wait: float, *, wait_for_port: bool = False
+) -> tuple[serial.Serial, _Kboot]:
     connection = _open_serial(port, baudrate)
     try:
         boot = _Kboot(connection)
@@ -342,7 +388,7 @@ def _enter_bootloader(port: str, baudrate: int, wait: float) -> tuple[serial.Ser
     _close_quietly(connection)
     # A device left in the bootloader by an interrupted update answers at 115200 only.
     waiting = _waiting_bootloader(port, 115200) if baudrate != 115200 else None
-    return waiting or _catch_bootloader(port, wait)
+    return waiting or _catch_bootloader(port, wait, wait_for_port=wait_for_port)
 
 
 def _program(boot: _Kboot, image: FirmwareImage, progress: _Progress | None) -> None:
@@ -404,6 +450,7 @@ def update_serial(
     verify: bool = True,
     progress: _Progress | None = None,
     power_cycle_wait: float = _POWER_CYCLE_WAIT,
+    wait_for_port: bool = False,
 ) -> UpdateResult:
     """Update the device on one explicit serial port from its Intel HEX image.
 
@@ -414,6 +461,10 @@ def update_serial(
     When nothing answers, a WARNING on the ``hipnuc.update`` logger asks for a
     power cycle, and the call blocks up to ``power_cycle_wait`` seconds to
     catch the bootloader as the device starts; 0 fails at once instead.
+
+    With ``wait_for_port=True``, a missing/disconnected port is reopened at
+    115200 during that same wait. Use a stable device path if USB numbers change.
+    This retry ends before erase/write; transfer failures are not restarted.
 
     ``progress(written, total)`` receives acknowledged byte counts; its
     exceptions, including KeyboardInterrupt, cancel without a reset. With
@@ -427,6 +478,8 @@ def update_serial(
     if not port:
         raise ValueError("Specify a serial port")
     _check_wait(power_cycle_wait)
+    if not isinstance(wait_for_port, bool):
+        raise ValueError("wait_for_port must be a bool")
     if baudrate is not None and (
         not isinstance(baudrate, int)
         or isinstance(baudrate, bool)
@@ -443,16 +496,24 @@ def update_serial(
     # A bootloader started by power-up after an interrupted update listens at
     # 115200 only; a short ping there comes first, and is harmless to an app.
     # A waiting bootloader answers at once, so these probes try only twice.
-    waiting = _waiting_bootloader(port, 115200, attempts=2) if first != 115200 else None
-    if not waiting:
-        info, found = _running_application(port, first)
-        waiting = None if info else _waiting_bootloader(port, first, attempts=2)
-        if not info and not waiting:
-            info, found = _running_application(port, None)
-        if not info and not waiting:
-            waiting = _catch_bootloader(port, power_cycle_wait)
+    try:
+        waiting = _waiting_bootloader(port, 115200, attempts=2) if first != 115200 else None
+        if not waiting:
+            info, found = _running_application(port, first)
+            waiting = None if info else _waiting_bootloader(port, first, attempts=2)
+            if not info and not waiting:
+                info, found = _running_application(port, None)
+            if not info and not waiting:
+                waiting = _catch_bootloader(port, power_cycle_wait, wait_for_port=wait_for_port)
+        connection, boot = waiting or _enter_bootloader(
+            port, found, power_cycle_wait, wait_for_port=wait_for_port
+        )
+    except TransportError as error:
+        # A USB port can disappear during the initial application/bootloader probes.
+        if not wait_for_port or isinstance(error, ResponseTimeout) or not _port_unavailable(error):
+            raise
+        connection, boot = _catch_bootloader(port, power_cycle_wait, wait_for_port=True)
     previous = info.firmware_version if info else None
-    connection, boot = waiting or _enter_bootloader(port, found, power_cycle_wait)
     try:
         _program(boot, image, progress)
     except BaseException:

@@ -11,7 +11,9 @@ CONFIG = Path(__file__).resolve().parent
 SDK_SOURCE = CONFIG.parent / "enviroment" / "python"
 CAPABILITY = (
     "from hipnuc import SerialDevice, update_serial; "
-    "from hipnuc._firmware_image import load_image"
+    "from hipnuc._firmware_image import load_image; "
+    "from inspect import signature; "
+    "assert 'wait_for_port' in signature(update_serial).parameters"
 )
 
 
@@ -58,21 +60,36 @@ def ensure_environment():
         os.execv(python, [str(python), "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
-def flash(image_path, port, baudrate, model, serial):
-    from hipnuc import SerialDevice, update_serial
+def flash(image_path, port, baudrate=None, model=None, serial=None):
+    from hipnuc import ResponseTimeout, SerialDevice, TransportError, VerificationError, update_serial
+    from hipnuc.update import _port_unavailable
     from hipnuc._firmware_image import load_image
 
     image = load_image(image_path)
     if image.debug:
         raise ValueError(f"固件使用调试校验标志: {image_path}")
-    with SerialDevice(port, baudrate, timeout=2.0) as device:
-        info = device.read_info()
-    if info.product_name != model or (serial and info.serial_number != serial):
-        raise ValueError("串口上的设备身份与此前的选择不符，请重新 scan")
+    info = None
+    # Without a cached baudrate, let the updater probe the bootloader first.
+    if (model or serial) and baudrate is not None:
+        try:
+            with SerialDevice(port, baudrate, timeout=2.0) as device:
+                info = device.read_info()
+        except (ResponseTimeout, VerificationError):
+            print("应用身份无应答或应答不完整，转入 Bootloader 探测。", flush=True)
+        except TransportError as error:
+            if not _port_unavailable(error):
+                raise
+            print("串口暂时不可用，转入等待串口和 Bootloader 的流程。", flush=True)
+        if info and (
+            (model and info.product_name != model) or
+            (serial and info.serial_number != serial)
+        ):
+            raise ValueError("串口上的设备身份与此前的选择不符，请重新 scan")
 
-    current_version = info.firmware_version or "未知"
+    current_version = info.firmware_version if info else "未知"
+    device_model = info.product_name if info else model or "HiPNUC"
     target_version = image.version or "未知"
-    print(f"{model} {port}: {current_version} -> {target_version} ({image_path.name})")
+    print(f"{device_model} {port}: {current_version} -> {target_version} ({image_path.name})")
 
     shown = -1
 
@@ -86,7 +103,11 @@ def flash(image_path, port, baudrate, model, serial):
             print("\n等待 IMU 重启并读回版本…", flush=True)
 
     print("升级期间请保持 IMU 静止和供电。", flush=True)
-    result = update_serial(image_path, port=port, baudrate=baudrate, progress=progress)
+    print("若出现 Power-cycle 提示，请在提示后的 60 秒内给 IMU 重新上电；串口未出现会等待，断开会重连。", flush=True)
+    result = update_serial(
+        image_path, port=port, baudrate=baudrate, progress=progress,
+        power_cycle_wait=60.0, wait_for_port=True,
+    )
     print(f"已验证固件版本: {result.verified_version}")
 
 
@@ -94,8 +115,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--port", required=True)
-    parser.add_argument("--baudrate", required=True, type=int)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--baudrate", type=int)
+    parser.add_argument("--model")
     parser.add_argument("--serial")
     options = parser.parse_args()
 

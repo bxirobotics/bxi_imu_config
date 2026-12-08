@@ -641,6 +641,7 @@ static void help() {
     std::cout << "用法: imu-tool [-p 串口] [命令] [选项]\n"
               << "  firmware                  查询选中的超核 IMU 固件版本\n"
               << "  update 固件路径           使用指定的固件升级超核 IMU\n"
+              << "                           恢复时加 -p 串口，可等待串口出现；提示后 60 秒内重新上电\n"
               << "  configure [--dry-run]    识别并配置；--dry-run 只读\n"
               << "  view [--duration 秒]     查看姿态、角速度、加速度和温度\n"
               << "  zero                     姿态设零（不修改陀螺零偏）、读回并保存\n"
@@ -726,7 +727,7 @@ static void run_update_process(std::vector<std::string> arguments) {
     } while (result < 0 && errno == EINTR);
     require(result == pid, "无法获取固件升级程序状态");
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-            "升级程序未成功完成，请查看上方输出并重新 scan");
+            "升级程序未成功完成，请查看上方输出；恢复升级可指定原串口重试");
 }
 
 static std::string hipnuc_version(const std::string& identity) {
@@ -758,18 +759,14 @@ static void show_firmware(Match& match) {
     std::cout << "当前固件版本: " << version << '\n';
 }
 
-static void update(Match& match, const Options& o) {
-    require(match.brand == "HiPNUC", "固件升级目前只支持超核 HiPNUC");
+static void update(const std::string& port, const Options& o,
+                   const std::string& model = {}, int baudrate = 0) {
     const auto script = update_script();
-    const auto identity = hipnuc_identity(match);
-    auto uid = field(identity, "UUID");
-    if (uid.empty()) uid = field(identity, "SN");
     std::vector<std::string> arguments{
-        "python3", "-B", script.string(), "--port", match.port,
-        "--baudrate", std::to_string(match.serial->baud), "--model", match.model,
+        "python3", "-B", script.string(), "--port", port,
         "--image", o.firmware_path.string()};
-    if (!uid.empty()) arguments.insert(arguments.end(), {"--serial", uid});
-    match.serial.reset();  // The Python SDK reopens and locks the same serial port.
+    if (!model.empty()) arguments.insert(arguments.end(), {"--model", model});
+    if (baudrate) arguments.insert(arguments.end(), {"--baudrate", std::to_string(baudrate)});
     run_update_process(std::move(arguments));
 }
 
@@ -778,7 +775,6 @@ static void act(Match& match, const Options& o) {
     std::cout << "[设备] " << match.brand << " " << match.model << " " << match.port << '\n';
     try {
         if (o.command == "firmware") { show_firmware(match); return; }
-        if (o.command == "update") { update(match, o); return; }
         if (o.command == "configure" || o.command == "setup") configure(match, o.dry);
         if (o.command == "zero" || o.command == "setup") calibrate(match, o);
         else if (o.command == "verify") verify(match, o);
@@ -822,10 +818,63 @@ struct Session {
         if (devices.size() == 1) { selected = 0; port = devices[0].port; }
         list();
     }
+    void update_device(const Options& o) {
+        std::string target = o.port.empty() ? port : o.port;
+        if (target.empty()) {
+            if (devices.empty()) discover("");
+            if (selected < 0) {
+                list();
+                require(isatty(STDIN_FILENO), "请先 select 编号，或用 -p 指定恢复串口");
+                std::cout << "选择设备编号（其它输入取消）: " << std::flush;
+                std::string choice;
+                std::getline(std::cin, choice);
+                choose(choice);
+            }
+            target = devices[selected].port;
+        }
+        std::error_code target_error;
+        const auto resolved_target = std::filesystem::canonical(target, target_error);
+        auto same_port = [&](const Match& device) {
+            if (device.port == target) return true;
+            if (target_error) return false;
+            std::error_code error;
+            const auto resolved = std::filesystem::canonical(device.port, error);
+            return !error && resolved == resolved_target;
+        };
+        const auto found = std::find_if(devices.begin(), devices.end(), same_port);
+        const int index = found == devices.end() ? -1 : int(found - devices.begin());
+        std::string model;
+        int baudrate = 0;
+        if (index >= 0) {
+            require(found->brand == "HiPNUC", "固件升级目前只支持超核 HiPNUC");
+            model = found->model;
+            if (found->serial) baudrate = found->serial->baud;
+        }
+        // Release handles for both the device path and aliases before the SDK
+        // opens the port, including a stale selection after an interrupted update.
+        for (auto& device : devices) if (same_port(device)) device.serial.reset();
+        port = target;
+        selected = index;
+        std::cout << "[升级串口] " << target << '\n';
+        update(target, o, model, baudrate);
+        if (interrupted) return;
+        try {
+            auto matches = scan(target);
+            require(matches.front().brand == "HiPNUC", "重连后未识别到超核 IMU");
+            if (index >= 0) devices[index] = std::move(matches.front());
+            else {
+                devices.push_back(std::move(matches.front()));
+                selected = int(devices.size() - 1);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "升级命令已结束，重连失败，请重新 scan: " << e.what() << '\n';
+        }
+    }
     void execute(const Options& o) {
         if (o.command == "help") { help(); return; }
         if (o.command == "scan") { discover(o.port); return; }
         if (o.command == "devices") { list(); return; }
+        if (o.command == "update") { update_device(o); return; }
         std::string target = o.port.empty() ? port : o.port;
         if (!target.empty()) {
             auto found = std::find_if(devices.begin(), devices.end(), [&](const Match& d) { return d.port == target; });
@@ -847,17 +896,6 @@ struct Session {
             std::string choice; std::getline(std::cin, choice); choose(choice);
         }
         act(devices[selected], o);
-        if (o.command == "update" && !interrupted) {
-            const auto target_port = devices[selected].port;
-            try {
-                auto matches = scan(target_port);
-                require(matches.front().brand == devices[selected].brand &&
-                        matches.front().model == devices[selected].model, "串口上的设备已变化");
-                devices[selected] = std::move(matches.front());
-            } catch (const std::exception& e) {
-                std::cerr << "升级命令已结束，重连失败，请重新 scan: " << e.what() << '\n';
-            }
-        }
     }
 };
 static int run(const Options& o) {

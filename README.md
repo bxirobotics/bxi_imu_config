@@ -105,7 +105,7 @@ chmod +x build_binary.sh
 
 ## 超核固件升级
 
-通过遥控器停止机器人后，用 `scan` / `select` 选中超核。指定适用于该型号的 Intel HEX 应用固件。
+通过遥控器停止机器人后，用 `scan` / `select` 选中超核，或用 `-p` 明确指定串口。指定适用于该型号的 Intel HEX 应用固件。
 必须提供一个固件路径，可使用相对于当前工作目录的路径或绝对路径。路径含空格时用引号包住。
 
 ```text
@@ -116,7 +116,24 @@ imu> update config/firmware.hex
 工具使用超核 SDK 校验镜像格式和 CRC。校验通过并确认目标设备后会写入指定镜像，支持重刷同版本和降级。
 升级期间保持 IMU 静止和供电，工具会在重启后读回版本。
 
-升级使用启动用户的 `~/hipnuc_venv`。环境缺少 SDK 时，从 `enviroment/python/` 安装。
+应用固件卡死、扫描不到设备时，使用实际连接的串口执行：
+
+```text
+imu> update config/firmware.hex -p /dev/ttyIMU
+```
+
+显式指定串口后，工具直接交给超核 SDK 探测 Bootloader。也可以先用 `port /dev/ttyIMU` 指定默认端口。
+若已有选中的超核设备，直接执行 `update 固件路径` 也支持应用无应答时进入恢复流程。
+当出现 `Power-cycle the device` 提示后，在 60 秒内给 IMU 重新上电，主控机保持运行。
+串口尚不存在时会等待出现；握手期间 USB 串口断开会自动重新打开，串口等待和握手共用这 60 秒，重连不重新计时。
+串口一出现就以 115200 波特率发送握手。权限不足、串口被其他程序占用仍会明确报错。
+只重试擦写前的连接与握手；开始擦写后若断开会报错退出，需要再次执行升级。
+推荐 USB 转串口适配器持续供电，只重启 IMU；USB 枚举过慢仍可能错过模块的上电窗口。
+若重新插入后 `ttyUSB0` 变为 `ttyUSB1`，请指定会重新建立的 `/dev/ttyIMU` 或 `/dev/serial/by-id/...` 稳定路径；工具不会自动选择其他串口。
+SDK 自动在上电窗口发送握手。应用无应答时无法核对型号，需确认指定端口和固件适用于目标模块。
+未指定端口且没有选中设备时仍会扫描，多台设备需先选择，避免自动选到其他设备。
+
+升级使用启动用户的 `~/hipnuc_venv`。环境缺少 SDK 或缺少串口等待功能时，从 `enviroment/python/` 安装或更新。
 缺少 venv 组件时会调用 `sudo apt install -y python3.10-venv`。
 可将 `setuptools`、`pyserial`、`click` 等安装依赖的 wheel 放到 `enviroment/wheels/` 供离线安装。
 分发时需让二进制能在同级目录或上一级目录找到 `config/`，并将 `enviroment/` 放在 `config/` 旁边。
