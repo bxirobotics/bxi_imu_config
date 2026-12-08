@@ -641,6 +641,9 @@ static void help() {
     std::cout << "用法: imu-tool [-p 串口] [命令] [选项]\n"
               << "  firmware                  查询选中的超核 IMU 固件版本\n"
               << "  update 固件路径           使用指定的固件升级超核 IMU\n"
+              << "                           文件名需含与产品型号匹配的 atf402 / atf415 标识\n"
+              << "  boot 固件路径             跳过身份/型号检查，直接等待 Bootloader 并刷写\n"
+              << "                           默认 /dev/ttyIMU，可加 -p 串口；提示后 60 秒内重启 IMU\n"
               << "  configure [--dry-run]    识别并配置；--dry-run 只读\n"
               << "  view [--duration 秒]     查看姿态、角速度、加速度和温度\n"
               << "  zero                     姿态设零（不修改陀螺零偏）、读回并保存\n"
@@ -680,12 +683,12 @@ static Options parse(const std::vector<std::string>& args, const std::string& de
         else {
             require(o.command.empty() && (a == "configure" || a == "setup" || a == "zero" ||
                 a == "view" || a == "verify" || a == "help" || a == "shell" ||
-                a == "scan" || a == "devices" || a == "update" || a == "firmware"),
+                a == "scan" || a == "devices" || a == "update" || a == "boot" || a == "firmware"),
                 "未知命令或选项: " + a);
             o.command = a;
-            if (o.command == "update") {
+            if (o.command == "update" || o.command == "boot") {
                 require(i + 1 < args.size() && !args[i + 1].empty() && args[i + 1].front() != '-',
-                        "用法: update 固件路径");
+                        "用法: " + o.command + " 固件路径");
                 o.firmware_path = std::filesystem::absolute(value());
                 require(std::filesystem::is_regular_file(o.firmware_path),
                         "找不到固件文件: " + o.firmware_path.string());
@@ -726,7 +729,7 @@ static void run_update_process(std::vector<std::string> arguments) {
     } while (result < 0 && errno == EINTR);
     require(result == pid, "无法获取固件升级程序状态");
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-            "升级程序未成功完成，请查看上方输出并重新 scan");
+            "升级程序未成功完成，请查看上方输出");
 }
 
 static std::string hipnuc_version(const std::string& identity) {
@@ -822,10 +825,33 @@ struct Session {
         if (devices.size() == 1) { selected = 0; port = devices[0].port; }
         list();
     }
+    void boot_device(const Options& o) {
+        const std::string target = !o.port.empty() ? o.port :
+            !port.empty() ? port : "/dev/ttyIMU";
+        std::error_code target_error;
+        const auto resolved_target = std::filesystem::canonical(target, target_error);
+        selected = -1;
+        for (size_t i = 0; i < devices.size(); ++i) {
+            auto& device = devices[i];
+            std::error_code error;
+            const auto resolved = std::filesystem::canonical(device.port, error);
+            if (device.port == target || (!target_error && !error && resolved == resolved_target)) {
+                // Python must acquire the same serial lock, including through aliases.
+                device.serial.reset();
+                selected = int(i);
+            }
+        }
+        port = target;
+        std::cout << "[Bootloader 恢复串口] " << target << '\n';
+        run_update_process({"python3", "-B", update_script().string(), "--boot",
+            "--port", target, "--image", o.firmware_path.string()});
+        if (!interrupted) std::cout << "恢复完成，请重新 scan 后使用其他设备命令。\n";
+    }
     void execute(const Options& o) {
         if (o.command == "help") { help(); return; }
         if (o.command == "scan") { discover(o.port); return; }
         if (o.command == "devices") { list(); return; }
+        if (o.command == "boot") { boot_device(o); return; }
         std::string target = o.port.empty() ? port : o.port;
         if (!target.empty()) {
             auto found = std::find_if(devices.begin(), devices.end(), [&](const Match& d) { return d.port == target; });
@@ -912,10 +938,10 @@ static bool input_line(const std::string& prompt, std::string& line, const std::
             size_t start = line.find_last_of(' '); start = start == std::string::npos ? 0 : start + 1;
             std::string prefix = line.substr(start);
             std::vector<std::string> choices;
-            if (start == 0) choices = {"scan", "devices", "select", "configure", "setup", "zero", "view", "verify", "firmware", "update", "port", "help", "quit", "exit"};
+            if (start == 0) choices = {"scan", "devices", "select", "configure", "setup", "zero", "view", "verify", "firmware", "update", "boot", "port", "help", "quit", "exit"};
             else if (line.substr(0, 5) == "port " || (start >= 3 && line.substr(start - 3, 3) == "-p ") || (start >= 7 && line.substr(start - 7, 7) == "--port ")) {
                 choices = paths("/dev/ttyUSB*"); auto acm = paths("/dev/ttyACM*"); choices.insert(choices.end(), acm.begin(), acm.end()); choices.push_back("auto");
-            } else if (line.rfind("update ", 0) != 0 && line.rfind("firmware ", 0) != 0) {
+            } else if (line.rfind("update ", 0) != 0 && line.rfind("boot ", 0) != 0 && line.rfind("firmware ", 0) != 0) {
                 choices = {"--dry-run", "--duration", "--mode", "--window", "--static-limit", "--no-save", "--yes", "--port"};
             }
             choices.erase(std::remove_if(choices.begin(), choices.end(), [&](const std::string& s) { return s.compare(0, prefix.size(), prefix) != 0; }), choices.end());

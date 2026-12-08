@@ -109,12 +109,43 @@ chmod +x build_binary.sh
 必须提供一个固件路径，可使用相对于当前工作目录的路径或绝对路径。路径含空格时用引号包住。
 
 ```text
-imu> fireware
-imu> update config/firmware.hex
+imu> firmware
+imu> update config/atf402_platform_v1.7.3_261125_adf1cb13-dirty.hex
 ```
+
+上例适用于盒装型号。升级前会重新发送 `LOG VERSION`，校验返回的产品型号与指定文件名的对应关系：
+
+| 产品型号 `PNAME` | 封装 | 文件名标识 |
+| --- | --- | --- |
+| `HI12S2-MI1-000` | 盒装 | `atf402` |
+| `CH040MP` | 贴片 | `atf415` |
+
+文件名标识不区分大小写，只检查文件名，不使用目录名判断；支持不同版本文件。
+型号未知、文件名缺少标识、标识不匹配或含有多个不同的 ATF 标识时，提示 `hex版本不匹配` 并拒绝升级。
+这项检查按文件名约定工作，不能验证镜像内容的硬件适用型号；请保留厂家固件命名。
 
 工具使用超核 SDK 校验镜像格式和 CRC。校验通过并确认目标设备后会写入指定镜像，支持重刷同版本和降级。
 升级期间保持 IMU 静止和供电，工具会在重启后读回版本。
+
+应用无应答、无法通过扫描或 `LOG VERSION` 时，可使用恢复命令：
+
+```text
+imu> boot config/atf402_platform_v1.7.3_261125_adf1cb13-dirty.hex
+```
+
+也可以从命令行直接运行，并用 `-p` 指定串口：
+
+```bash
+sudo ./dist/imu-tool boot config/atf415_1.7.1_build_Dec_29_2025.hex -p /dev/ttyIMU
+```
+
+`boot` 使用指定串口；未指定时使用本终端当前端口，否则默认 `/dev/ttyIMU`。无需先 `scan` 或 `select`。
+恢复前不读取 `LOG VERSION`，不发送 `REBOOT` / `REBOOT BL`，也不做产品型号与文件名匹配；HEX 格式、CRC 和对齐检查仍保留。
+USB 转串口应保持连接、串口已经存在。出现 `Power-cycle the device` 提示后，在 60 秒内让 IMU 本体断电再上电。
+第一组 `5A A6` 立即发送，此后约每 20 ms 发送一次，波特率 115200。收到 CRC 正确的回复并确认 Bootloader 连接后才开始擦写。
+超时或按 `Ctrl+C` 会停止等待；尚未确认连接时不会擦写。开始擦写后不自动重试失败的操作。
+写入完成后重启，读取新应用的版本进行验证。恢复使用的固件需自行确认适用于目标模块。
+握手与擦写复用 SDK 的协议实现；固定 20 ms 的等待循环在辅助脚本内，不修改 SDK 的 `update.py`。
 
 升级使用启动用户的 `~/hipnuc_venv`。环境缺少 SDK 时，从 `enviroment/python/` 安装。
 缺少 venv 组件时会调用 `sudo apt install -y python3.10-venv`。
